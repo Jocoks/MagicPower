@@ -27,11 +27,20 @@
         <span class="feature-arrow">›</span>
       </a>
 
+      <a class="feature" href="#/procs">
+        <span class="feature-icon">🔧</span>
+        <span class="feature-body">
+          <span class="feature-title">运行中的应用</span>
+          <span class="feature-desc">列出用户级进程，可单独停止</span>
+        </span>
+        <span class="feature-arrow">›</span>
+      </a>
+
       <!-- 以后新增功能：在这里加一张 .feature 卡片，
            并在下方 view 区域加对应视图即可 -->
     </nav>
 
-    <p class="home-foot">MagicPower 1.0.0 · 需要 root</p>
+    <p class="home-foot">MagicPower 1.2.0 · 需要 root</p>
   </div>
 
   <!-- ==================== 发热自检 ==================== -->
@@ -102,6 +111,24 @@
       </section>
 
     </div>
+  </div>
+
+  <!-- ==================== 运行中的应用 ==================== -->
+  <div id="view-procs" class="view" hidden>
+    <header class="page-head">
+      <button id="procs-back" class="back" aria-label="返回">‹</button>
+      <h1>运行中的应用</h1>
+    </header>
+
+    <p class="lead">只列 uid ≥ 10000 的普通应用进程，系统进程不会出现。停止后系统可能重新拉起该应用。</p>
+
+    <div class="bar">
+      <button id="procs-refresh" class="primary">刷新</button>
+      <label class="check"><input type="checkbox" id="procs-auto"> 每 5 秒自动刷新</label>
+    </div>
+
+    <div id="procs-status" class="status" role="status" aria-live="polite"></div>
+    <ul id="procs-list" class="procs"></ul>
   </div>
 
 </div>

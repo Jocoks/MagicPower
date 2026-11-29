@@ -4,9 +4,12 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Base64;
 import android.view.View;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -19,6 +22,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -46,6 +50,9 @@ public class MainActivity extends Activity {
     private static final String BASE = "http://" + HOST + ":" + PORT + "/";
     private static final String BIN = "magicpower-check";
     private static final String TMP_BIN = "/data/local/tmp/" + BIN;
+
+    /** 图标缓存：包名 → data URI。Activity 重建后继续复用，避免反复解码。 */
+    private static final java.util.HashMap<String, String> ICON_CACHE = new java.util.HashMap<>();
 
     private WebView webView;
 
@@ -291,6 +298,49 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        /**
+         * 「运行中的应用」列表的 App 图标。
+         *
+         * <p>Go 服务跑在 root 下、没有 PackageManager，拿不到 Launcher 图标，
+         * 所以由 WebView 过桥取：返回 data:image/png;base64,...；不是应用包
+         * （如 /usr/local/bin/node）或已卸载时返回空串，前端退化成灰色占位块。
+         */
+        @JavascriptInterface
+        public String appIcon(String name) {
+            if (name == null || name.isEmpty() || name.length() > 200) {
+                return "";
+            }
+            // 子进程名形如 com.foo:service，图标查主包
+            int colon = name.indexOf(':');
+            String pkg = colon > 0 ? name.substring(0, colon) : name;
+            synchronized (ICON_CACHE) {
+                String cached = ICON_CACHE.get(pkg);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+            String data = "";
+            try {
+                android.graphics.drawable.Drawable icon = getPackageManager().getApplicationIcon(pkg);
+                int size = 72;
+                Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bitmap);
+                icon.setBounds(0, 0, size, size);
+                icon.draw(canvas);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                bitmap.compress(Bitmap.CompressFormat.PNG, 90, out);
+                bitmap.recycle();
+                data = "data:image/png;base64,"
+                        + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+            } catch (Throwable ignored) {
+                // 非应用包或已卸载：返回空串，前端用占位块
+            }
+            synchronized (ICON_CACHE) {
+                ICON_CACHE.put(pkg, data);
+            }
+            return data;
+        }
     }
 
     /**
@@ -304,7 +354,9 @@ public class MainActivity extends Activity {
             return;
         }
         String url = webView.getUrl();
-        if (url != null && url.contains("#/thermal")) {
+        String hash = url != null && url.contains("#") ? url.substring(url.indexOf('#')) : "";
+        // 功能页（#/thermal、#/persona、#/procs…）先回首页；首页（#/ 或没有 hash）才退出
+        if (hash.startsWith("#/") && hash.length() > 2) {
             webView.evaluateJavascript("location.hash='#/'", null);
             return;
         }

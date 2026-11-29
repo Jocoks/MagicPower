@@ -25,7 +25,9 @@
 - 后台样本不足 120 秒、或换算结果 >10W 时不显示后台值；
 - 屏幕功率只统计有亮屏记录的整点，单小时 >6W 视为异常整点剔除；
 - 实时读取系统管家自己的 `smartpowerprovider` 数据，按天/按小时缓存；
-- **应用内发热自检页**：桌面图标打开即是诊断页面，检查逻辑与 `tools/thermal-check.sh` 同源。
+- **应用内发热自检页**：桌面图标打开即是诊断页面，检查逻辑与 `tools/thermal-check.sh` 同源；
+- **运行中的应用**：列出所有 uid ≥ 10000 的用户级进程（包名、PID、CPU、内存、线程数），每个都能单独停止；系统进程不会出现在列表里；
+- **修正最高频功耗漏算**：荣耀 `power_profile` 把超大核最高档 4608MHz 的电流标成 0，耗电排行的 CPU 能耗对这一段恒记 0。模块在 `com.hihonor.powergenie` 进程里把 0 值兜底成同簇相邻档的电流（4512MHz = 1324mA），只改 0 值，其余原样。
 
 ## 异常发热自检（tools/thermal-check.sh）
 
@@ -102,14 +104,14 @@ su -c 'kill -9 <pid>'
 |---|---|
 | 系统 | 荣耀 MagicOS 11 / Android 17（BRT-AN00 实测） |
 | 框架 | LSPosed，libxposed API 102+ |
-| 作用域 | `com.hihonor.systemmanager` |
+| 作用域 | `com.hihonor.systemmanager`（电池页标注）+ `com.hihonor.powergenie`（修正最高频功耗漏算） |
 
 系统管家版本变化后类名/字段可能被 R8 改名，模块会静默失效；需要按新版本重新核对注入点。
 
 ## 安装
 
 1. 签名并安装 APK（本仓库只提供未签名产物）。安装后桌面会出现 **MagicPower** 图标，点开就是发热自检页。
-2. LSPosed → 模块 → 启用 MagicPower，作用域勾选 `com.hihonor.systemmanager`。
+2. LSPosed → 模块 → 启用 MagicPower，作用域勾选 `com.hihonor.systemmanager` 和 `com.hihonor.powergenie`。后者用于修正 4608MHz 档的功耗漏算，不勾选时标注功能照常工作，只是最高频仍会被少算。
 3. 强行停止一次系统管家，再打开 设置 → 电池。
 
 > 包名 `io.github.jocoks.magicpower`；从旧包名 `io.github.jocoks.lspbatterypower` 升级需要先卸载旧模块。

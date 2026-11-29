@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -770,6 +772,274 @@ func handleStop(w http.ResponseWriter, r *http.Request) {
 	log.Printf("stop pid=%d mode=%q ok=%v: %s", req.PID, req.Mode, ok, msg)
 }
 
+// ---------- 运行中的应用（用户级进程） ----------
+
+// procListTTL 是停止接口认可进程列表的时限。
+const procListTTL = 30 * time.Second
+
+// UserProc 是「运行中的应用」列表的一行。
+type UserProc struct {
+	PID     int     `json:"pid"`
+	UID     int     `json:"uid"`
+	Name    string  `json:"name"`
+	CPU     float64 `json:"cpu"`
+	RSSMB   float64 `json:"rssMb"`
+	Threads int     `json:"threads"`
+	// System 表示该进程的包是预装系统应用（pm list packages -s）。
+	System bool `json:"system"`
+	// Risk 是停止风险：high 表示停掉会直接影响使用（桌面、系统界面、输入法…）。
+	Risk string `json:"risk,omitempty"`
+}
+
+var (
+	procMu    sync.Mutex
+	procToken string
+	procPids  map[int]bool
+	procAt    time.Time
+)
+
+// readUidAndThreads 一次读 /proc/PID/status，取真实 uid 和线程数。
+func readUidAndThreads(pid int) (uid, threads int, ok bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		switch {
+		case strings.HasPrefix(line, "Uid:"):
+			if f := strings.Fields(line); len(f) >= 2 {
+				uid, _ = strconv.Atoi(f[1])
+			}
+		case strings.HasPrefix(line, "Threads:"):
+			if f := strings.Fields(line); len(f) >= 2 {
+				threads, _ = strconv.Atoi(f[1])
+			}
+		}
+	}
+	return uid, threads, true
+}
+
+// procLabel 用 cmdline 的第一个参数（Android 应用进程就是包名），空则退回 comm。
+func procLabel(pid int) string {
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		if fields := strings.Split(string(b), "\x00"); len(fields) > 0 && fields[0] != "" {
+			return truncate(fields[0], 64)
+		}
+	}
+	return readTrim(fmt.Sprintf("/proc/%d/comm", pid))
+}
+
+// readRSSMB 读 /proc/PID/statm 的 RSS 页数并换算成 MB。
+func readRSSMB(pid int) float64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(string(b))
+	if len(f) < 2 {
+		return 0
+	}
+	pages, err := strconv.ParseInt(f[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return float64(pages*4096) / (1024 * 1024)
+}
+
+// listUserProcs 在采样窗口内列出所有 uid >= 10000 的进程，按 CPU 降序。
+func listUserProcs(windowMs int) []UserProc {
+	before := snapshot()
+	time.Sleep(time.Duration(windowMs) * time.Millisecond)
+	after := snapshot()
+	windowSec := float64(windowMs) / 1000.0
+
+	sysSet := systemPackages()
+	out := make([]UserProc, 0, 128)
+	for pid, a := range after {
+		uid, threads, ok := readUidAndThreads(pid)
+		if !ok || uid < 10000 || pid == os.Getpid() {
+			continue
+		}
+		up := UserProc{
+			PID:     pid,
+			UID:     uid,
+			Name:    procLabel(pid),
+			RSSMB:   readRSSMB(pid),
+			Threads: threads,
+		}
+		pkg := pkgOf(up.Name)
+		up.System = sysSet[pkg]
+		up.Risk = riskOf(pkg)
+		if b, ok := before[pid]; ok {
+			du := a.utime - b.utime
+			ds := a.stime - b.stime
+			if du >= 0 && ds >= 0 {
+				up.CPU = float64(du+ds) / (windowSec * clockTicks) * 100.0
+			}
+		}
+		out = append(out, up)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CPU != out[j].CPU {
+			return out[i].CPU > out[j].CPU
+		}
+		return out[i].RSSMB > out[j].RSSMB
+	})
+	return out
+}
+
+// pkgOf 把 "com.foo:service"、"/system/bin/sh" 这类进程名取成包名候选。
+func pkgOf(name string) string {
+	if i := strings.IndexByte(name, ':'); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// highRiskPkgs 是「停掉会直接影响使用」的预装包：桌面、系统界面、电话、管家。
+// 输入法按包名里的 inputmethod 判断，避免换一款输入法就漏。
+var highRiskPkgs = map[string]bool{
+	"com.android.systemui":         true,
+	"com.android.settings":         true,
+	"com.android.phone":            true,
+	"com.hihonor.android.launcher": true,
+	"com.hihonor.hnofficelauncher": true,
+	"com.hihonor.systemmanager":    true,
+}
+
+func riskOf(pkg string) string {
+	if highRiskPkgs[pkg] || strings.Contains(pkg, "inputmethod") {
+		return "high"
+	}
+	return ""
+}
+
+// sysPkgTTL 是系统包缓存的时效；pm 命令只要 0.01 秒，5 分钟足够。
+const sysPkgTTL = 5 * time.Minute
+
+var (
+	sysPkgMu  sync.Mutex
+	sysPkgSet map[string]bool
+	sysPkgAt  time.Time
+)
+
+// systemPackages 用 `pm list packages -s` 拿预装系统包集合（含已更新的系统应用）。
+// 失败时沿用上一次结果；一次都没拿到时返回 nil，调用方不标记即可。
+func systemPackages() map[string]bool {
+	sysPkgMu.Lock()
+	defer sysPkgMu.Unlock()
+	if sysPkgSet != nil && time.Since(sysPkgAt) < sysPkgTTL {
+		return sysPkgSet
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/system/bin/pm", "list", "packages", "-s").Output()
+	if err != nil {
+		log.Printf("pm list packages -s: %v", err)
+		return sysPkgSet
+	}
+	set := make(map[string]bool, 512)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package:") {
+			set[strings.TrimPrefix(line, "package:")] = true
+		}
+	}
+	sysPkgSet = set
+	sysPkgAt = time.Now()
+	return set
+}
+
+func handleProcs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "只接受 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	procs := listUserProcs(400)
+	token := newToken()
+	pids := make(map[int]bool, len(procs))
+	for _, p := range procs {
+		pids[p.PID] = true
+	}
+
+	procMu.Lock()
+	procToken = token
+	procPids = pids
+	procAt = time.Now()
+	procMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"token": token,
+		"ts":    time.Now().Format("2006-01-02 15:04:05"),
+		"procs": procs,
+	}); err != nil {
+		log.Printf("encode procs: %v", err)
+	}
+}
+
+// handleProcStop 停止「运行中的应用」列表里的一个进程。
+// 校验与发热自检的停止接口同构：令牌、列表时效、名单、uid 身份。
+func handleProcStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeStop(w, http.StatusMethodNotAllowed, false, "只接受 POST")
+		return
+	}
+	var req struct {
+		PID   int    `json:"pid"`
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeStop(w, http.StatusBadRequest, false, "请求格式错误")
+		return
+	}
+
+	procMu.Lock()
+	token, pids, at := procToken, procPids, procAt
+	procMu.Unlock()
+
+	if req.Token == "" || req.Token != token {
+		writeStop(w, http.StatusForbidden, false, "校验令牌无效，请刷新列表后再操作")
+		return
+	}
+	if time.Since(at) > procListTTL {
+		writeStop(w, http.StatusForbidden, false, "列表已过期，请刷新后再操作")
+		return
+	}
+	if req.PID <= 0 {
+		writeStop(w, http.StatusBadRequest, false, "PID 非法")
+		return
+	}
+	if !pids[req.PID] {
+		writeStop(w, http.StatusForbidden, false, "该进程不在最近一次列表里")
+		return
+	}
+	uid, _, ok := readUidAndThreads(req.PID)
+	if !ok {
+		writeStop(w, http.StatusForbidden, false, "进程已不存在")
+		return
+	}
+	if uid < 10000 {
+		writeStop(w, http.StatusForbidden, false, "只允许停止用户级进程（uid ≥ 10000）")
+		return
+	}
+	if isCritical(req.PID) {
+		writeStop(w, http.StatusForbidden, false, "关键进程，禁止停止")
+		return
+	}
+
+	msg, ok := stopProcess(req.PID, "")
+	code := http.StatusOK
+	if !ok {
+		code = http.StatusConflict
+	}
+	writeStop(w, code, ok, msg)
+	log.Printf("proc stop pid=%d: %s", req.PID, msg)
+}
+
 // noCache 让 WebView / 浏览器每次都取最新的 HTML/CSS/JS。
 // 没有它时升级 APK 后会继续渲染旧页面（缓存里那份）。
 func noCache(next http.Handler) http.Handler {
@@ -793,6 +1063,8 @@ func main() {
 	mux.Handle("/", noCache(http.FileServer(http.FS(sub))))
 	mux.HandleFunc("/api/check", handleCheck)
 	mux.HandleFunc("/api/stop", handleStop)
+	mux.HandleFunc("/api/procs", handleProcs)
+	mux.HandleFunc("/api/procs/stop", handleProcStop)
 
 	log.Printf("MagicPower 发热自检已启动: http://%s", *addr)
 	if err := http.ListenAndServe(*addr, mux); err != nil {

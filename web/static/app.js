@@ -329,22 +329,160 @@ function toggleAuto(enabled) {
   }
 }
 
+
+/* ---------- 运行中的应用 ---------- */
+
+const procState = { token: '', procs: [], timer: null, busy: false, stopping: false };
+
+async function loadProcs() {
+  if (procState.busy || procState.stopping) return;
+  procState.busy = true;
+  const status = $('procs-status');
+  status.textContent = '正在读取进程列表…';
+  status.className = 'status busy';
+  $('procs-refresh').disabled = true;
+  try {
+    const res = await fetch('/api/procs', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    procState.token = data.token;
+    procState.procs = data.procs || [];
+    renderProcs(procState.procs);
+    status.textContent = `共 ${procState.procs.length} 个用户级进程 · ${data.ts}`;
+    status.className = 'status';
+  } catch (err) {
+    status.textContent = '读取失败：' + (err.message || err);
+    status.className = 'status error';
+  } finally {
+    procState.busy = false;
+    $('procs-refresh').disabled = false;
+  }
+}
+
+function renderProcs(procs) {
+  const list = $('procs-list');
+  if (!procs.length) {
+    list.innerHTML = '<li class="proc-empty">没有正在运行的用户级进程。</li>';
+    return;
+  }
+  list.innerHTML = procs.map((p) => {
+    const tag = p.risk === 'high'
+      ? '<span class="proc-tag high">高风险</span>'
+      : (p.system ? '<span class="proc-tag system">系统</span>' : '');
+    return `
+    <li class="proc">
+      <img class="proc-icon" alt="" data-pkg="${esc(p.name)}">
+      <div class="proc-main">
+        <span class="proc-name">${esc(p.name)}${tag}</span>
+        <span class="proc-meta">PID ${p.pid} · uid ${p.uid} · ${p.threads} 线程 · ${p.rssMb.toFixed(0)} MB</span>
+      </div>
+      <div class="proc-side">
+        <span class="proc-cpu">${p.cpu.toFixed(1)}%</span>
+        <button class="stop-btn" data-pid="${p.pid}" data-name="${esc(p.name)}">停止</button>
+      </div>
+    </li>`;
+  }).join('');
+
+  list.querySelectorAll('.stop-btn').forEach((btn) => {
+    btn.addEventListener('click', () => onProcStop(btn));
+  });
+  hydrateProcIcons(list);
+}
+
+// 图标要通过 WebView 的 MP 桥从 PackageManager 取（Go 服务拿不到）。
+// 一次一个、每帧补一张，避免 100 个图标同步解码卡住页面。
+function hydrateProcIcons(list) {
+  if (!(window.MP && typeof window.MP.appIcon === 'function')) return;
+  const imgs = Array.from(list.querySelectorAll('.proc-icon'));
+  let i = 0;
+  const step = () => {
+    const img = imgs[i++];
+    if (!img) return;
+    try {
+      const url = window.MP.appIcon(img.dataset.pkg);
+      if (url) {
+        img.src = url;
+        img.classList.add('ready');
+      }
+    } catch (err) {
+      // 取不到就保持占位块
+    }
+    setTimeout(step, 0);
+  };
+  step();
+}
+
+async function onProcStop(btn) {
+  const pid = Number(btn.dataset.pid);
+  const name = btn.dataset.name;
+  const proc = procState.procs.find((p) => p.pid === pid);
+  let risk = '';
+  if (proc && proc.risk === 'high') {
+    risk = '\n\n⚠ 该进程与系统界面、桌面或输入法直接相关。停止后系统可能立即重启它，期间可能出现黑屏、无法输入或界面闪退。';
+  } else if (proc && proc.system) {
+    risk = '\n\n这是预装系统应用，停止后可能被系统立即拉起，相关系统功能会短暂异常。';
+  }
+  const confirmed = await askConfirm(
+    '确认停止这个进程？',
+    `${name}（PID ${pid}）${risk}\n\n会先发送 SIGTERM，2 秒后仍在则发送 SIGKILL。`
+  );
+  if (!confirmed) return;
+
+  procState.stopping = true;
+  btn.disabled = true;
+  btn.textContent = '停止中…';
+  const status = $('procs-status');
+  let ok = false;
+  try {
+    const res = await fetch('/api/procs/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid, token: procState.token })
+    });
+    const data = await res.json();
+    ok = !!data.ok;
+    status.textContent = ok ? `${name}：${data.message}` : `停止失败：${data.message}`;
+    status.className = 'status' + (ok ? '' : ' error');
+  } catch (err) {
+    status.textContent = '停止请求失败：' + (err.message || err);
+    status.className = 'status error';
+  } finally {
+    procState.stopping = false;
+    btn.disabled = false;
+    btn.textContent = '停止';
+  }
+  if (ok) await loadProcs();
+}
+
+function toggleProcAuto(on) {
+  if (procState.timer) {
+    clearInterval(procState.timer);
+    procState.timer = null;
+  }
+  if (on) procState.timer = setInterval(loadProcs, 5000);
+}
+
 /* ---------- 初始化 ---------- */
 
 $('run').addEventListener('click', runCheck);
 $('copy').addEventListener('click', onCopy);
 $('auto').addEventListener('change', (e) => toggleAuto(e.target.checked));
 $('back').addEventListener('click', () => { location.hash = '#/'; });
+$('procs-back').addEventListener('click', () => { location.hash = '#/'; });
+$('procs-refresh').addEventListener('click', loadProcs);
+$('procs-auto').addEventListener('change', (e) => toggleProcAuto(e.target.checked));
 
 /* ---------- 路由 ----------
  * 用 hash 路由而不是一次性渲染，方便以后继续加功能页：
  * 新增功能 = 在 index.html 加一个 view + 这里加一条映射。
  */
-const VIEWS = ['home', 'thermal'];
+const VIEWS = ['home', 'thermal', 'procs'];
 
 function route() {
   const hash = location.hash || '#/';
-  const view = hash === '#/thermal' ? 'thermal' : 'home';
+  let view = 'home';
+  if (hash === '#/thermal') view = 'thermal';
+  else if (hash === '#/procs') view = 'procs';
 
   if (view !== currentView) {
     currentView = view;
@@ -355,19 +493,26 @@ function route() {
     window.scrollTo(0, 0);
   }
 
+  if (view !== 'procs') {
+    // 离开列表页就停掉自动刷新，避免在后台一直读 /proc 耗电
+    if ($('procs-auto').checked) {
+      $('procs-auto').checked = false;
+    }
+    toggleProcAuto(false);
+  }
+
   if (view !== 'thermal') {
     // 离开检查页就停掉自动刷新，避免在后台一直采样耗电
     if ($('auto').checked) {
       $('auto').checked = false;
     }
     toggleAuto(false);
-    return;
-  }
-
-  // 只在真正进入检查页时才发起采样，首页不空转
-  if (!state.report && !state.running) {
+  } else if (!state.report && !state.running) {
+    // 只在真正进入检查页时才发起采样，首页不空转
     runCheck();
   }
+
+  if (view === 'procs') loadProcs();
 }
 
 window.addEventListener('hashchange', route);

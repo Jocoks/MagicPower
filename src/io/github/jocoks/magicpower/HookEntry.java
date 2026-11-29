@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -46,6 +47,8 @@ public final class HookEntry extends XposedModule {
 
     private static final String TAG = "LspBatteryPower";
     private static final String TARGET_PKG = "com.hihonor.systemmanager";
+    /** 耗电排行的每 App 能量由这个包的 PowerKitService 计算，运行在 com.hihonor.iaware 进程。 */
+    private static final String POWERGENIE_PKG = "com.hihonor.powergenie";
     private static final String ADAPTER_CLASS = "com.hihonor.systemmanager.power.ui.k";
 
     private static final String POWER_AUTHORITY = "com.hihonor.android.smartpowerprovider";
@@ -60,6 +63,10 @@ public final class HookEntry extends XposedModule {
     private static final double SHRINK_SECONDS = 120d;
 
     private static volatile boolean sHooked;
+    private static volatile boolean sCpuTopStepHooked;
+
+    /** 每个 CPU 簇最近一次读到的非零档电流（mA），用于给最高档的 0 值兜底。 */
+    private static final Map<Integer, Double> CPU_CURRENT_BY_CLUSTER = new ConcurrentHashMap<>();
 
     private static final Object CACHE_LOCK = new Object();
     private static final Map<Long, DayScreen> DAY_SCREEN = new HashMap<>();
@@ -75,10 +82,61 @@ public final class HookEntry extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!TARGET_PKG.equals(param.getPackageName())) {
+        String pkg = param.getPackageName();
+        if (TARGET_PKG.equals(pkg)) {
+            install(param.getClassLoader());
+        } else if (POWERGENIE_PKG.equals(pkg)) {
+            installCpuTopStepFallback();
+        }
+    }
+
+    /**
+     * 修正「4608MHz 档电流被标定为 0」导致的 CPU 能耗漏算。
+     *
+     * <p>耗电排行的每 App 能量不是系统管家算的：它来自 com.hihonor.powergenie 的
+     * PowerKitService（运行在 com.hihonor.iaware 进程），经 Binder 以 PowerUsageState 返回。
+     * 该服务在 {@code b.s(long,long,long[][],...)} 里对每个 CPU 簇按 step 从 0 递增调用
+     * {@code PowerProfile.getAveragePowerForCpuCore(cluster, step)}，再把「该档时间占比 × 总时间 ×
+     * 该档电流」累加成能量。荣耀的 power_profile 把超大核最高档 4608MHz 标成 0，
+     * 于是这一档的时间乘 0，能量恒为 0。
+     *
+     * <p>利用「按 step 递增取值」这一调用形态：0 值直接沿用同簇上一次读到的非零电流
+     * （4608 之前必然先读到 4512 档的 1324mA），只改 0 值，其余原样放行。
+     * 若缓存里没有该簇的值，仍返回原值，行为与未打补丁一致。
+     */
+    private void installCpuTopStepFallback() {
+        if (sCpuTopStepHooked) {
             return;
         }
-        install(param.getClassLoader());
+        synchronized (HookEntry.class) {
+            if (sCpuTopStepHooked) {
+                return;
+            }
+            try {
+                Class<?> profile = Class.forName("com.android.internal.os.PowerProfile");
+                Method method = profile.getMethod("getAveragePowerForCpuCore", int.class, int.class);
+                hook(method)
+                        .setId("cpu-top-step-fallback")
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept(new Hooker() {
+                            @Override
+                            public Object intercept(Chain chain) throws Throwable {
+                                double current = ((Number) chain.proceed()).doubleValue();
+                                int cluster = ((Number) chain.getArg(0)).intValue();
+                                if (current > 0d) {
+                                    CPU_CURRENT_BY_CLUSTER.put(cluster, current);
+                                    return current;
+                                }
+                                Double previous = CPU_CURRENT_BY_CLUSTER.get(cluster);
+                                return previous != null ? previous : current;
+                            }
+                        });
+                sCpuTopStepHooked = true;
+                log(Log.INFO, TAG, "hooked PowerProfile.getAveragePowerForCpuCore for 4608MHz fallback");
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "hook PowerProfile failed", t);
+            }
+        }
     }
 
     private void install(ClassLoader cl) {

@@ -481,3 +481,96 @@ td.hot { color: var(--danger); font-weight: 600; }
   .primary { padding: 12px 20px; }
   select { padding: 10px 32px 10px 14px; font-size: 15px; }
 }
+
+/* ---------- 运行中的应用 ---------- */
+
+.procs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #e5e6eb;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.proc {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  border-bottom: 1px solid #f0f1f3;
+}
+
+.proc:last-child { border-bottom: 0; }
+
+.proc-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #eef0f3;
+  flex-shrink: 0;
+  object-fit: cover;
+}
+
+.proc-main { flex: 1; min-width: 0; }
+
+.proc-name {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f2329;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proc-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  vertical-align: 1px;
+}
+
+.proc-tag.system {
+  color: #8a6d00;
+  background: #fff4d6;
+}
+
+.proc-tag.high {
+  color: #b42318;
+  background: #fee4e2;
+}
+
+.proc-meta {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: #86909c;
+}
+
+.proc-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.proc-cpu {
+  min-width: 46px;
+  text-align: right;
+  font-size: 12.5px;
+  color: #4e5969;
+  font-variant-numeric: tabular-nums;
+}
+
+.proc-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: #86909c;
+  font-size: 13px;
+}
