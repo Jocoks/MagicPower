@@ -25,6 +25,7 @@
 - 后台样本不足 120 秒、或换算结果 >10W 时不显示后台值；
 - 屏幕功率只统计有亮屏记录的整点，单小时 >6W 视为异常整点剔除；
 - 实时读取系统管家自己的 `smartpowerprovider` 数据，按天/按小时缓存；
+- **系统状态页**：首页点「系统状态」进入。整机占用与每核占用/频率/温度，按调频组自动分成「超大核 / 大核 / 小核」；调频组卡片（当前/最小/最大/硬件上限与 governor）；电池电量图形（随电量变化，充电时有流光和闪电）、充放电功率、电压、设计/满充/剩余容量、健康度、循环次数；电量卡片按状态切换——充电时显示充电功率曲线（每 3 秒采一次电压×电流），不充电时显示系统 BatteryStats 记录的掉电曲线；温度与屏幕（亮度 + 系统管家统计的屏幕功耗）；CPU 每秒采样，页面每 2 秒刷新，离开页面立即停止；
 - **应用内发热自检页**：桌面图标打开即是诊断页面，检查逻辑与 `tools/thermal-check.sh` 同源；
 - **运行中的应用**：列出所有 uid ≥ 10000 的用户级进程（包名、PID、CPU、内存、线程数），每个都能单独停止；系统进程不会出现在列表里；
 - **修正最高频功耗漏算**：荣耀 `power_profile` 把超大核最高档 4608MHz 的电流标成 0，耗电排行的 CPU 能耗对这一段恒记 0。模块在 `com.hihonor.powergenie` 进程里把 0 值兜底成同簇相邻档的电流（4512MHz = 1324mA），只改 0 值，其余原样。
@@ -52,11 +53,12 @@ su -c 'sh thermal-check.sh 10'   # 自定义采样窗口
 >
 > 阈值来自一次真实故障：某常驻 Node 代理服务的父进程退出后，孤儿进程在 syscall 自旋里空转 22 小时，单核 98%（内核态 59%），大核 84.1℃，电池 47℃。
 
-## 网页检查面板（web/）
+## 网页检查面板（server/）
 
-浏览器读不到 `/proc`，也拿不到电池温度，所以检查必须在能读系统节点的地方做。`web/` 是一个 Go 服务 + 单页前端：
+浏览器读不到 `/proc`，也拿不到电池温度，所以检查必须在能读系统节点的地方做。`server/` 是一个 C++17 服务 + 单页前端：
 
 - 后端直接读 `/proc`、`/sys`，判定逻辑与 `tools/thermal-check.sh` 一致；
+- 只依赖标准库与 POSIX，没有第三方依赖；前端静态文件在构建期被嵌进二进制，部署只有一个可执行文件；
 - 前端是原生 HTML/CSS/JS，白色主题，手机自适应；
 - 结果页带**一键复制日志**，方便贴到 issue 或发给别人；
 - 支持「每 30 秒自动刷新」，方便盯温度变化。
@@ -64,9 +66,16 @@ su -c 'sh thermal-check.sh 10'   # 自定义采样窗口
 ### 构建与运行
 
 ```sh
-cd web
-go build -o magicpower-check .
-su -c './magicpower-check -addr 127.0.0.1:8787'
+cd server
+./build.sh host                       # 本机构建（读本机 /proc；调试用）
+su -c './build/host/magicpower-check -addr 127.0.0.1:8787'
+```
+
+Android 版（APK 内置的那个）用 NDK 交叉编译：
+
+```sh
+./build.sh android "$ANDROID_NDK_HOME"     # 默认 API 29，aarch64
+./build.sh test                            # 单元测试 + HTTP 集成测试
 ```
 
 然后手机浏览器打开 <http://127.0.0.1:8787>。采样窗口在页面里选（3 / 5 / 10 秒）。
@@ -126,7 +135,12 @@ su -c 'kill -9 <pid>'
 ./build.sh
 ```
 
-产物在 `build/MagicPower-<version>-unsigned.apk`。构建依赖 `tools/android.jar`、`tools/libxposed-api.jar`、`tools/d8.jar`，这些大文件不入库，需要自行放置。
+产物在 `build/MagicPower-<version>-unsigned.apk`。构建依赖：
+
+- `tools/android.jar`、`tools/libxposed-api.jar`、`tools/d8.jar`（大文件，不入库，需要自行放置）；
+- Android NDK（用于交叉编译 `server/`，可用 `ANDROID_NDK_HOME` 或 `NDK` 指定；本仓库在 NDK r29 上验证过）。
+
+检查服务也可以单独构建和测试：`server/build.sh host` / `server/build.sh android` / `server/build.sh test`。
 
 ## 已知限制
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 通知中心日历（LSPosed 模块）—— 容器内离线构建（无 Gradle）。
+# MagicPower（LSPosed 模块 + 内置检查服务）—— 容器内离线构建（无 Gradle）。
 # 产物未签名，交给用户自己签。
 set -e
 
@@ -14,20 +14,33 @@ VN=$(grep -o 'android:versionName="[^"]*"' "$ROOT/AndroidManifest.xml" | cut -d'
 OUT="$BUILD/MagicPower-${VN}-unsigned.apk"
 echo "versionCode -> $VC"
 
-[ -x /usr/local/go/bin/go ] && PATH="/usr/local/go/bin:$PATH"
-export PATH
-
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/assets"
 
-echo "[0/6] go build (检查页面服务)"
-if command -v go >/dev/null 2>&1; then
-    ( cd "$ROOT/web" && go build -o "$BUILD/assets/magicpower-check" . )
-    echo "    -> $(du -h "$BUILD/assets/magicpower-check" | cut -f1)"
-else
-    echo "    !! 未找到 go，APK 将不含检查页面"
-    rmdir "$BUILD/assets" 2>/dev/null || true
+echo "[0/6] C++ 检查服务 (server/)"
+find_ndk() {
+    if [ -n "${ANDROID_NDK_HOME:-}" ]; then echo "$ANDROID_NDK_HOME"; return; fi
+    if [ -n "${NDK:-}" ]; then echo "$NDK"; return; fi
+    for candidate in \
+        "$HOME/Android/Sdk/ndk/"* \
+        "$HOME/Android/ndk/"* \
+        "$HOME/ndk/"* \
+        /opt/android-ndk* \
+        /usr/local/android-ndk*; do
+        if [ -d "$candidate/toolchains/llvm/prebuilt" ]; then
+            echo "$candidate"
+            return
+        fi
+    done
+}
+NDK_DIR=$(find_ndk)
+if [ -z "$NDK_DIR" ]; then
+    echo "    !! 找不到 Android NDK；请设置 ANDROID_NDK_HOME=/path/to/ndk 后重试" >&2
+    exit 1
 fi
+ANDROID_API=29 OUT="$BUILD/assets/magicpower-check" \
+    "$ROOT/server/build.sh" android "$NDK_DIR" >/dev/null
+echo "    -> $(du -h "$BUILD/assets/magicpower-check" | cut -f1)"
 
 echo "[1/6] javac"
 javac -source 8 -target 8 -nowarn -Xlint:-options \

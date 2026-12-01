@@ -19,6 +19,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
@@ -34,7 +35,7 @@ import java.net.URL;
  * 发热自检页面入口。
  *
  * <p>检查本身要读 /proc 和 /sys，普通应用受 hidepid 限制看不到别的进程，
- * 所以页面背后是一个内置的 Go 服务（assets/magicpower-check）。首次打开时：
+ * 所以页面背后是一个内置的检查服务（assets/magicpower-check，C++ 实现）。首次打开时：
  * <ol>
  *   <li>把二进制从 assets 释放到应用私有目录；</li>
  *   <li>用 su 复制到 /data/local/tmp 并以后台会话启动；</li>
@@ -50,6 +51,8 @@ public class MainActivity extends Activity {
     private static final String BASE = "http://" + HOST + ":" + PORT + "/";
     private static final String BIN = "magicpower-check";
     private static final String TMP_BIN = "/data/local/tmp/" + BIN;
+    /** 服务运行期写下的数据（充电功率曲线）。升级时随旧服务一起清掉。 */
+    private static final String DATA_FILE = "/data/local/tmp/magicpower-charge-power.tsv";
 
     /** 图标缓存：包名 → data URI。Activity 重建后继续复用，避免反复解码。 */
     private static final java.util.HashMap<String, String> ICON_CACHE = new java.util.HashMap<>();
@@ -182,6 +185,19 @@ public class MainActivity extends Activity {
             return null;
         }
 
+        // 覆盖安装导致 versionCode 变化时，旧页面缓存与旧版本的数据文件都要清掉，
+        // 否则升级后仍会看到上一版的数据/页面。
+        final boolean versionChanged = deployed != versionCode;
+        if (versionChanged) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    webView.clearCache(true);
+                    WebStorage.getInstance().deleteAllData();
+                }
+            });
+        }
+
         try {
             File local = new File(getFilesDir(), BIN);
             // 不能用文件长度判断是否需要更新：代码微调后二进制长度可能完全相同，
@@ -191,8 +207,11 @@ public class MainActivity extends Activity {
             }
 
             // 先清掉旧实例：按 exe 精确匹配，避免误杀别的进程。
+            // 版本变化时顺手删掉旧服务写下的数据文件（充电功率曲线）。
+            String cleanup = versionChanged ? "rm -f " + DATA_FILE + "; " : "";
             String cmd = "for p in /proc/[0-9]*; do e=$(readlink $p/exe 2>/dev/null); "
                     + "case \"$e\" in " + TMP_BIN + ") kill -9 ${p#/proc/} 2>/dev/null;; esac; done; "
+                    + cleanup
                     + "cp '" + local.getAbsolutePath() + "' " + TMP_BIN
                     + " && chmod 755 " + TMP_BIN
                     + " && (setsid " + TMP_BIN + " -addr " + HOST + ":" + PORT
@@ -302,7 +321,7 @@ public class MainActivity extends Activity {
         /**
          * 「运行中的应用」列表的 App 图标。
          *
-         * <p>Go 服务跑在 root 下、没有 PackageManager，拿不到 Launcher 图标，
+         * <p>检查服务跑在 root 下、没有 PackageManager，拿不到 Launcher 图标，
          * 所以由 WebView 过桥取：返回 data:image/png;base64,...；不是应用包
          * （如 /usr/local/bin/node）或已卸载时返回空串，前端退化成灰色占位块。
          */
