@@ -131,15 +131,21 @@ void writePlainError(http::Response& response, int status, const std::string& me
     response.body = message + "\n";
 }
 
+int64_t epochMillisecondsNow() {
+    struct timespec ts {};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
 }  // namespace
 
 App::App(Root root)
     : root_(std::move(root)),
       cpuSampler_(root_),
-      powerRecorder_(root_),
       selfPid_(static_cast<int>(::getpid())),
       startAt_(std::chrono::steady_clock::now()),
-      stopToken_(newToken()) {
+      stopToken_(newToken()),
+      powerRecorder_(root_) {
     cpuSampler_.start();
     powerRecorder_.start();
 }
@@ -151,6 +157,10 @@ void App::handle(const http::Request& request, http::Response& response) {
     }
     if (request.path == "/api/status") {
         handleStatus(request, response);
+        return;
+    }
+    if (request.path == "/api/usage") {
+        handleUsage(request, response);
         return;
     }
     if (request.path == "/api/stop") {
@@ -243,6 +253,12 @@ void App::handleStatus(const http::Request&, http::Response& response) {
         json::writeInt(body, core.id);
         body += ",\"usedPercent\":";
         json::writeNumber(body, core.usedPercent);
+        body += ",\"usedHistory\":[";
+        for (size_t k = 0; k < core.usedHistory.size(); ++k) {
+            if (k > 0) body.push_back(',');
+            json::writeNumber(body, core.usedHistory[k]);
+        }
+        body += "]";
         body += ",\"curFreqKHz\":";
         json::writeInt(body,
                        core.id < static_cast<int>(coreFrequencies.size())
@@ -336,6 +352,36 @@ void App::handleStatus(const http::Request&, http::Response& response) {
     body += ",\"windowMinutes\":";
     json::writeInt(body, screen.windowMinutes);
     body += "}}\n";
+
+    response.status = 200;
+    response.contentType = "application/json; charset=utf-8";
+    response.headers.push_back({"Cache-Control", "no-store"});
+    response.body = std::move(body);
+}
+
+void App::handleUsage(const http::Request& request, http::Response& response) {
+    const bool refresh = request.query.find("refresh=1") != std::string::npos;
+    std::string body;
+    {
+        std::lock_guard<std::mutex> lock(usageMutex_);
+        if (!refresh && usageValid_ &&
+            std::chrono::steady_clock::now() - usageAt_ < std::chrono::minutes(5)) {
+            body = usageJson_;
+        }
+    }
+    if (body.empty()) {
+        Battery battery = readBattery(root_);
+        BatteryExtras extras = readBatteryExtras(root_, battery);
+        const double capacityMah =
+            extras.fullCapacityMah > 0 ? static_cast<double>(extras.fullCapacityMah)
+                                       : static_cast<double>(extras.designCapacityMah);
+        UsageReport report = readUsageReport(root_, epochMillisecondsNow(), capacityMah);
+        body = usageJson(report);
+        std::lock_guard<std::mutex> lock(usageMutex_);
+        usageJson_ = body;
+        usageAt_ = std::chrono::steady_clock::now();
+        usageValid_ = true;
+    }
 
     response.status = 200;
     response.contentType = "application/json; charset=utf-8";

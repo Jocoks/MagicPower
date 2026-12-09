@@ -100,7 +100,14 @@ void CpuStatusSampler::loop() {
         CpuStatus status = computeCpuStatus(*previous, *current, seconds);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            latest_ = status;
+            // 每核保留最近 5 个 1 秒窗口的占用。核数变化（极罕见）时自然重建。
+            for (size_t i = 0; i < status.cores.size(); ++i) {
+                std::vector<double>& history = status.cores[i].usedHistory;
+                if (i < latest_.cores.size()) history = latest_.cores[i].usedHistory;
+                history.push_back(status.cores[i].usedPercent);
+                if (history.size() > kCoreHistorySeconds) history.erase(history.begin());
+            }
+            latest_ = std::move(status);
         }
         previous = current;
         previousAt = now;

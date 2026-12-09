@@ -9,10 +9,15 @@
 #include "paths.hpp"
 #include "procfs.hpp"
 
+// 系统状态页每核柱状图保留的秒数：5 根柱，每根一秒。
+inline constexpr size_t kCoreHistorySeconds = 5;
+
 // 系统状态页用的 CPU 占用：整机 + 每个核，不做进程级统计。
 struct CoreUsage {
     int id = 0;
     double usedPercent = 0;
+    // 最近 kCoreHistorySeconds 秒的占用（旧 → 新），不足时长度更小。
+    std::vector<double> usedHistory;
 };
 
 struct CpuStatus {

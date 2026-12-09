@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -35,6 +36,7 @@
 #include "procs.hpp"
 #include "report.hpp"
 #include "status.hpp"
+#include "usage.hpp"
 #include "stop.hpp"
 #include "strutil.hpp"
 
@@ -643,6 +645,18 @@ void testCpuStatusSampler() {
         CpuStatus status = sampler.latest();
         CHECK(status.available);
         CHECK_DOUBLE(status.usedPercent, 0);  // 夹具里的计数不变
+
+        // 每核历史最多留 5 条：轮询等它攒满，再多跑几轮也不能变长。
+        for (int i = 0; i < 100 && (status.cores.empty() ||
+                                    status.cores[0].usedHistory.size() < kCoreHistorySeconds);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            status = sampler.latest();
+        }
+        CHECK_INT(status.cores.size(), 1);
+        CHECK_INT(status.cores[0].usedHistory.size(), kCoreHistorySeconds);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK_INT(sampler.latest().cores[0].usedHistory.size(), kCoreHistorySeconds);
     }  // 析构必须能停掉线程并 join
 
     // 读不到 /proc/stat 时一直保持 available=false（页面显示“采样中”）。
@@ -1274,7 +1288,7 @@ void testHttp() {
     CHECK(result.headers["cache-control"].find("no-cache") != std::string::npos);
     CHECK(std::string(index->content).find("id=\"status-cpu-value\"") != std::string::npos);
     CHECK(std::string(index->content).find("id=\"status-cores\"") != std::string::npos);
-    CHECK(std::string(index->content).find("id=\"status-clusters\"") != std::string::npos);
+    CHECK(std::string(index->content).find("id=\"status-core-count\"") != std::string::npos);
     CHECK(std::string(index->content).find("id=\"status-battery-detail\"") != std::string::npos);
     CHECK(std::string(appJs->content).find("/api/status") != std::string::npos);
     CHECK(std::string(index->content).find("id=\"status-curve-chart\"") != std::string::npos);
@@ -1395,6 +1409,16 @@ void testHttp() {
     CHECK(cores->items[0].find("temperature") != nullptr);
     CHECK_DOUBLE(cores->items[0].find("temperature")->number, 52.3);
 
+    // 柱状图用的每核历史：数组、只存数字，长度不超过 5。
+    const json::Value* coreHistory = cores->items[0].find("usedHistory");
+    CHECK(coreHistory != nullptr && coreHistory->type == json::Value::Type::Array);
+    CHECK(!coreHistory->items.empty() &&
+          coreHistory->items.size() <= kCoreHistorySeconds);
+    for (const json::Value& point : coreHistory->items) {
+        CHECK(point.type == json::Value::Type::Number);
+        CHECK_DOUBLE(point.number, 0);  // 夹具里 /proc/stat 不变
+    }
+
     // 调频组。
     const json::Value* clusters = cpuStatus->find("clusters");
     CHECK(clusters != nullptr && clusters->type == json::Value::Type::Array);
@@ -1456,6 +1480,30 @@ void testHttp() {
     CHECK(discharge->find("available")->asBool(dischargeAvailable));
     CHECK(!dischargeAvailable);
     CHECK(discharge->find("points") != nullptr && discharge->find("points")->items.empty());
+
+    // 5.2) /api/usage：测试环境没有系统 provider，结构仍要完整（7 天、汇总字段）。
+    CHECK(client.send(requestText("GET", "/api/usage")));
+    CHECK(client.read(result));
+    CHECK_INT(result.status, 200);
+    CHECK_TEXT(result.headers["content-type"], "application/json; charset=utf-8");
+    CHECK(json::parse(result.body, report, error));
+    const json::Value* usageAvailable = report.find("available");
+    CHECK(usageAvailable != nullptr && usageAvailable->type == json::Value::Type::Bool);
+    const json::Value* usageRange = report.find("range");
+    CHECK(usageRange != nullptr);
+    CHECK(usageRange->find("days") != nullptr);
+    const json::Value* usageDays = report.find("days");
+    CHECK(usageDays != nullptr && usageDays->items.size() == 7);
+    CHECK(usageDays->items[0].find("label") != nullptr);
+    const json::Value* usageSlope = report.find("slope");
+    CHECK(usageSlope != nullptr && usageSlope->type == json::Value::Type::Object);
+    CHECK(usageSlope->find("all") != nullptr);
+    CHECK(usageSlope->find("steepest") != nullptr);
+    const json::Value* usageSummary = report.find("summary");
+    CHECK(usageSummary != nullptr);
+    CHECK(usageSummary->find("capacityMah") != nullptr);
+    CHECK(usageSummary->find("avgScreenMs") != nullptr);
+    CHECK(usageSummary->find("busiest") != nullptr);
 
     // 6) /api/check 的 window 参数越界时回落到 5 秒。
     CHECK(client.send(requestText("GET", "/api/check?window=99")));
@@ -1596,6 +1644,126 @@ void testHttp() {
     CHECK_TEXT(result.headers["connection"], "close");
 }
 
+// ---------- 手机使用数据 ----------
+
+void testUsageParsing() {
+    const std::string historyOutput =
+        "Row: 0 date=1796140800000, name=tv.danmaku.bili, forepower=167958, backpower=227, foretime=485989\n"
+        "Row: 1 date=1796140800000, name=display, forepower=84377, backpower=0, foretime=0\n"
+        "No result found.\n";
+    std::vector<UsageHistoryRow> history;
+    CHECK(parseUsageHistory(historyOutput, history));
+    CHECK_INT(history.size(), 2);
+    CHECK_TEXT(history[0].name, "tv.danmaku.bili");
+    CHECK_DOUBLE(history[0].forePower, 167958.0);
+    CHECK_INT(history[0].foreTimeMs, 485989);
+    CHECK_TEXT(history[1].name, "display");
+
+    const std::string levelOutput =
+        "Row: 0 date=1796140800000, level=68, charge=true\n"
+        "Row: 1 date=1796142600000, level=80, charge=false\n";
+    std::vector<UsageLevelRow> levels;
+    CHECK(parseUsageLevels(levelOutput, levels));
+    CHECK_INT(levels.size(), 2);
+    CHECK(levels[0].charging);
+    CHECK_INT(levels[0].level, 68);
+    CHECK(!levels[1].charging);
+    CHECK_INT(levels[1].level, 80);
+
+    const std::string screenOutput =
+        "Row: 0 ontime=1796165785889, offtime=1796174484542\n";
+    std::vector<UsageScreenSession> screens;
+    CHECK(parseScreenSessions(screenOutput, screens));
+    CHECK_INT(screens.size(), 1);
+    CHECK_INT(screens[0].offMs - screens[0].onMs, 8698653);
+
+    // 空输出/无关行不能误判成有数据。
+    std::vector<UsageHistoryRow> none;
+    CHECK(!parseUsageHistory("No result found.\n", none));
+    CHECK(none.empty());
+}
+
+void testUsageReport() {
+    const int64_t nowMs = static_cast<int64_t>(std::time(nullptr)) * 1000;
+    UsageReport empty = computeUsageReport(nowMs, 10000, {}, {}, {});
+    CHECK_INT(empty.days.size(), 7);
+    CHECK(!empty.available);
+    CHECK_INT(empty.busiestDay, -1);
+    CHECK_INT(empty.days[0].date.size(), 10);
+
+    const int64_t day0 = empty.days[0].dayStartMs;
+    const int64_t day1 = empty.days[1].dayStartMs;
+    const int64_t day2 = empty.days[2].dayStartMs;
+    const int64_t day3 = empty.days[3].dayStartMs;
+    const int64_t hour = 3600000LL;
+
+    std::vector<UsageHistoryRow> history = {
+        {day1 + hour, "com.a", 3600, 0, hour},
+        {day1 + 2 * hour, "com.a", 3600, 0, hour},
+        {day2 + hour, "com.b", 1800, 0, hour},
+    };
+    std::vector<UsageLevelRow> levels = {
+        {day0, 60, false},
+        {day0 + 1800000, 59, false},
+        {day3 + hour, 50, true},
+        {day3 + hour + 1800000, 51, true},
+        {day3 + 2 * hour, 52, false},
+    };
+    std::vector<UsageScreenSession> screens = {
+        {day0 + 10 * hour, day0 + 12 * hour},
+        {day0 + 20 * hour, day0 + 21 * hour},
+    };
+
+    UsageReport report = computeUsageReport(nowMs, 10000, history, levels, screens);
+    CHECK(report.available);
+    CHECK_INT(report.days.size(), 7);
+    CHECK_INT(report.days[0].screenOnMs, 3 * hour);
+    CHECK_INT(report.days[1].foregroundMs, 2 * hour);
+    CHECK_DOUBLE(report.days[1].energyMah, 2.0);
+    CHECK_INT(report.days[2].foregroundMs, hour);
+    CHECK_DOUBLE(report.days[2].energyMah, 0.5);
+    CHECK_INT(report.days[0].levelStart, 60);
+    CHECK_INT(report.days[0].levelEnd, 59);
+    CHECK_INT(report.days[0].levelMin, 59);
+    CHECK_INT(report.days[0].levelMax, 60);
+    CHECK_INT(report.days[3].chargeMs, hour);
+    CHECK_INT(report.busiestDay, 1);
+    CHECK_INT(report.lightestDay, 2);
+    CHECK_INT(report.levels.size(), 5);
+
+    CHECK_INT(report.apps.size(), 2);
+    CHECK_TEXT(report.apps[0].name, "com.a");
+    CHECK_INT(report.apps[0].foregroundMs, 2 * hour);
+    CHECK_DOUBLE(report.apps[0].energyMah, 2.0);
+    CHECK_TEXT(report.apps[1].name, "com.b");
+    CHECK_DOUBLE(report.apps[1].energyMah, 0.5);
+
+    // 日均：(2.0 + 0.5) mAh / 7 天 = 0.4（保留 0.1）。
+    CHECK_DOUBLE(report.avgEnergyMah, 0.4);
+    CHECK_DOUBLE(report.dailyPercent, 0.0);
+    CHECK_INT(report.avgScreenMs, 1542857);
+
+    // 放电斜率：只有 day0 的 60→59（半小时掉 1%，息屏）计入；day3 在充电，排除。
+    CHECK_DOUBLE(report.dischargePercentPerHour, 2.0);
+    CHECK_DOUBLE(report.screenOffPercentPerHour, 2.0);
+    CHECK_DOUBLE(report.screenOnPercentPerHour, 0.0);
+    CHECK_DOUBLE(report.dischargeHours, 0.5);
+    CHECK_DOUBLE(report.days[0].dischargePercentPerHour, 2.0);
+    CHECK(report.days[1].dischargePercentPerHour < 0);
+    CHECK_INT(report.fastestDay, 0);
+    CHECK_INT(report.slowestDay, 0);
+    CHECK_DOUBLE(report.steepest.rate, 2.0);
+    CHECK_INT(report.steepest.startMs, day0);
+    // 按天拆开：当天掉电 1%，只有息屏区间，亮屏斜率因不足 0.5h 记为无数据。
+    CHECK_DOUBLE(report.days[0].dropPercent, 1.0);
+    CHECK(report.days[0].screenOnRate < 0);
+    CHECK_DOUBLE(report.days[0].screenOffRate, 2.0);
+    CHECK_INT(report.maxDropDay, 0);
+    CHECK_INT(report.minDropDay, 0);
+    CHECK_INT(report.steepest.endMs, day0 + 1800000);
+    CHECK(!report.steepest.screenOn);
+}
+
 // ---------- 主函数 ----------
 
 void runTest(const char* name, void (*function)()) {
@@ -1618,6 +1786,8 @@ int main() {
     runTest("屏幕亮度与系统能耗", testScreen);
     runTest("掉电曲线解析", testDischargeCurve);
     runTest("充电功率记录", testChargePowerRecorder);
+    runTest("手机使用数据解析", testUsageParsing);
+    runTest("手机使用数据汇总", testUsageReport);
     runTest("判定逻辑", testJudge);
     runTest("文本与 JSON 与 Go 版本一致", testGoldenOutputs);
     runTest("JSON 写入", testJsonWriter);

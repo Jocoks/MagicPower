@@ -3,6 +3,9 @@ package io.github.jocoks.magicpower;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.graphics.Color;
+import android.os.PowerManager;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.text.SpannableString;
@@ -21,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -79,6 +83,39 @@ public final class HookEntry extends XposedModule {
     private static volatile long sWindowMs;
     private static final Pattern TIME_RANGE = Pattern.compile(
             "(\\d{1,2}):(\\d{2})\\s*[–—~-]\\s*(\\d{1,2}):(\\d{2})");
+
+    /**
+     * Scene 口径：每 5 秒采一次电池电流×电压（整机功耗），按当时的前台 App 归属，
+     * 存在内存 + SharedPreferences 里；电池页每行显示「平均 x.xW · 最高 y℃」。
+     * 只统计亮屏、放电、未充电的样本。
+     */
+    private static final String SCENE_PREFS = "magicpower_scene";
+    private static final long SCENE_TICK_MS = 5000L;
+    private static final long SCENE_KEEP_MS = 9L * DAY_MS;
+    private static final long SCENE_MIN_MS = 70000L;
+    private static final Object SCENE_LOCK = new Object();
+    private static final TreeMap<Long, Map<String, SceneStat>> SCENE = new TreeMap<>();
+    private static volatile boolean sSceneStarted;
+    private static volatile Context sSceneContext;
+    private static volatile long sSceneLastMs;
+    private static volatile String sSceneForeground;
+    private static volatile boolean sSceneErrorLogged;
+    private static volatile boolean sSceneFirstLogged;
+    private static int sSceneSaveTick;
+
+    private static final class SceneStat {
+        double wattSec;
+        long secMs;
+        float maxTempC;
+
+        void add(double watts, long dtMs, float tempC) {
+            wattSec += watts * dtMs / 1000.0d;
+            secMs += dtMs;
+            if (tempC > maxTempC) {
+                maxTempC = tempC;
+            }
+        }
+    }
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -174,6 +211,7 @@ public final class HookEntry extends XposedModule {
                 hookModelLoad(cl);
                 hookTimeRange();
                 sHooked = true;
+                ensureSceneSampler(currentApplication());
                 log(Log.INFO, TAG, "hooked " + ADAPTER_CLASS + ".onBindViewHolder");
             } catch (Throwable t) {
                 log(Log.ERROR, TAG, "hook failed", t);
@@ -423,6 +461,18 @@ public final class HookEntry extends XposedModule {
             return;
         }
 
+        ensureSceneSampler(percentView.getContext());
+        if (pkgName != null) {
+            long[] range = sceneWindow();
+            SceneStat scene = sceneStat(pkgName, range[0], range[1]);
+            if (scene.secMs >= SCENE_MIN_MS) {
+                setSceneLabel(percentView, percent,
+                        scene.wattSec * 1000.0d / (double) scene.secMs, scene.maxTempC,
+                        scene.secMs);
+                return;
+            }
+        }
+
         long windowMs = sWindowMs;
         if (!sevenDayList && windowMs > 0L && windowMs <= 2L * HOUR_MS) {
             if (usageState == null) {
@@ -504,6 +554,273 @@ public final class HookEntry extends XposedModule {
             bgWatts = 0d;
         }
         setLabeledText(percentView, percent, foreground, bgWatts, 1, 0.05d, fgTimeMs, bgTimeMs);
+    }
+
+    // ---------- Scene 口径采样 ----------
+
+    private static Context currentApplication() {
+        try {
+            Class<?> thread = Class.forName("android.app.ActivityThread");
+            Method method = thread.getMethod("currentApplication");
+            Object value = method.invoke(null);
+            return value instanceof Context ? (Context) value : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void ensureSceneSampler(Context context) {
+        if (sSceneStarted || context == null) {
+            return;
+        }
+        synchronized (HookEntry.class) {
+            if (sSceneStarted) {
+                return;
+            }
+            Context app = context.getApplicationContext();
+            sSceneContext = app != null ? app : context;
+            loadSceneStats();
+            Thread thread = new Thread(HookEntry::sceneLoop, "MagicPowerScene");
+            thread.setDaemon(true);
+            thread.start();
+            sSceneStarted = true;
+            Log.i(TAG, "scene sampler started");
+        }
+    }
+
+    private static void sceneLoop() {
+        while (true) {
+            try {
+                Thread.sleep(SCENE_TICK_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            try {
+                sampleScene();
+            } catch (Throwable t) {
+                if (!sSceneErrorLogged) {
+                    sSceneErrorLogged = true;
+                    Log.e(TAG, "scene sample failed", t);
+                }
+            }
+        }
+    }
+
+    private static void sampleScene() {
+        Context ctx = sSceneContext;
+        if (ctx == null) {
+            return;
+        }
+        PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        if (pm == null || !pm.isInteractive()) {
+            sSceneLastMs = 0L;
+            return;
+        }
+        // 直接用电池节点：current_now 是 mA、voltage_now 是 µV、temp 是 0.1℃。
+        if (!"Discharging".equals(readSysfsText("/sys/class/power_supply/battery/status"))) {
+            sSceneLastMs = 0L;
+            return;
+        }
+        int currentMa = readSysfsInt("/sys/class/power_supply/battery/current_now");
+        int voltageUv = readSysfsInt("/sys/class/power_supply/battery/voltage_now");
+        int tempTenths = readSysfsInt("/sys/class/power_supply/battery/temp");
+        if (currentMa == 0 || voltageUv <= 0) {
+            sSceneLastMs = 0L;
+            return;
+        }
+        double watts = (Math.abs((double) currentMa) / 1000.0d) * (voltageUv / 1000000.0d);
+        if (watts <= 0.05d || watts > 30d) {
+            sSceneLastMs = 0L;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        String pkg = foregroundPackage(ctx, now);
+        if (pkg == null || pkg.isEmpty()) {
+            sSceneLastMs = 0L;
+            return;
+        }
+        long previous = sSceneLastMs;
+        if (previous > 0L && now - previous > SCENE_TICK_MS * 6) {
+            sSceneLastMs = now;
+            return;
+        }
+        long dt = previous > 0L ? now - previous : SCENE_TICK_MS;
+        sSceneLastMs = now;
+        long hour = now / HOUR_MS * HOUR_MS;
+        float tempC = tempTenths / 10.0f;
+        synchronized (SCENE_LOCK) {
+            SCENE.computeIfAbsent(hour, k -> new HashMap<>())
+                    .computeIfAbsent(pkg, k -> new SceneStat())
+                    .add(watts, dt, tempC);
+            long cutoff = now - SCENE_KEEP_MS;
+            SCENE.headMap(cutoff, false).clear();
+        }
+        if (!sSceneFirstLogged) {
+            sSceneFirstLogged = true;
+            Log.i(TAG, String.format(Locale.US, "scene first sample %s %.2fW", pkg, watts));
+        }
+        if (++sSceneSaveTick % 6 == 0) {
+            saveSceneStats();
+        }
+    }
+
+    private static int readSysfsInt(String path) {
+        try (java.io.BufferedReader reader =
+                     new java.io.BufferedReader(new java.io.FileReader(path))) {
+            String line = reader.readLine();
+            return line == null ? 0 : Integer.parseInt(line.trim());
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static String readSysfsText(String path) {
+        try (java.io.BufferedReader reader =
+                     new java.io.BufferedReader(new java.io.FileReader(path))) {
+            String line = reader.readLine();
+            return line == null ? "" : line.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String foregroundPackage(Context ctx, long now) {
+        Object service = ctx.getSystemService(Context.USAGE_STATS_SERVICE);
+        if (!(service instanceof UsageStatsManager)) {
+            return null;
+        }
+        UsageStatsManager usm = (UsageStatsManager) service;
+        // 前台 App 可能已经持续几分钟（只有开始使用时有一条 RESUMED），
+        // 所以查 10 分钟内的最近一条，并缓存住上一次的结果。
+        UsageEvents events = usm.queryEvents(now - 10L * 60L * 1000L, now);
+        if (events == null) {
+            return sSceneForeground;
+        }
+        UsageEvents.Event event = new UsageEvents.Event();
+        String pkg = null;
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event);
+            if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) {
+                pkg = event.getPackageName();
+            }
+        }
+        if (pkg != null && !pkg.isEmpty()) {
+            sSceneForeground = pkg;
+        }
+        return sSceneForeground;
+    }
+
+    private static SceneStat sceneStat(String pkg, long from, long to) {
+        SceneStat total = new SceneStat();
+        long startHour = from / HOUR_MS * HOUR_MS;
+        long endHour = to / HOUR_MS * HOUR_MS;
+        synchronized (SCENE_LOCK) {
+            for (Map.Entry<Long, Map<String, SceneStat>> entry
+                    : SCENE.subMap(startHour, true, endHour, true).entrySet()) {
+                SceneStat stat = entry.getValue().get(pkg);
+                if (stat == null) {
+                    continue;
+                }
+                total.wattSec += stat.wattSec;
+                total.secMs += stat.secMs;
+                if (stat.maxTempC > total.maxTempC) {
+                    total.maxTempC = stat.maxTempC;
+                }
+            }
+        }
+        return total;
+    }
+
+    private static long[] sceneWindow() {
+        long now = System.currentTimeMillis();
+        long windowMs = sWindowMs;
+        long windowStart = sWindowStart;
+        if (windowMs == HOUR_MS && windowStart > 0L) {
+            return new long[]{windowStart, windowStart + HOUR_MS};
+        }
+        if (windowMs > DAY_MS) {
+            long from = windowStart > 0L ? windowStart : now - windowMs;
+            return new long[]{from, from + windowMs};
+        }
+        return new long[]{now - DAY_MS, now};
+    }
+
+    private static void setSceneLabel(TextView view, String percent, double avgWatts,
+                                      float maxTempC, long secMs) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.US, "平均%.1fW", avgWatts));
+        if (maxTempC > 0f) {
+            sb.append(String.format(Locale.US, " · %.0f℃", maxTempC));
+        }
+        sb.append(" · ").append(formatSceneDuration(secMs));
+        sb.append(" · ").append(percent);
+        view.setText(sb.toString());
+    }
+
+    private static String formatSceneDuration(long secMs) {
+        long seconds = Math.max(1L, (secMs + 500L) / 1000L);
+        if (seconds < 60L) {
+            return seconds + "s";
+        }
+        long minutes = seconds / 60L;
+        long rest = seconds % 60L;
+        if (minutes < 60L) {
+            return rest == 0L ? minutes + "m" : minutes + "m" + rest + "s";
+        }
+        return (minutes / 60L) + "h" + (minutes % 60L) + "m";
+    }
+
+    private static void loadSceneStats() {
+        try {
+            String raw = sSceneContext.getSharedPreferences(SCENE_PREFS, Context.MODE_PRIVATE)
+                    .getString("data", "");
+            if (raw == null || raw.isEmpty()) {
+                return;
+            }
+            long cutoff = System.currentTimeMillis() - SCENE_KEEP_MS;
+            synchronized (SCENE_LOCK) {
+                SCENE.clear();
+                for (String line : raw.split("\n")) {
+                    String[] parts = line.split("\t");
+                    if (parts.length != 5) {
+                        continue;
+                    }
+                    long hour = Long.parseLong(parts[0]);
+                    if (hour < cutoff) {
+                        continue;
+                    }
+                    SceneStat stat = new SceneStat();
+                    stat.wattSec = Double.parseDouble(parts[2]);
+                    stat.secMs = Long.parseLong(parts[3]);
+                    stat.maxTempC = Float.parseFloat(parts[4]);
+                    SCENE.computeIfAbsent(hour, k -> new HashMap<>()).put(parts[1], stat);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "load scene stats failed", t);
+        }
+    }
+
+    private static void saveSceneStats() {
+        Context ctx = sSceneContext;
+        if (ctx == null) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        synchronized (SCENE_LOCK) {
+            for (Map.Entry<Long, Map<String, SceneStat>> hour : SCENE.entrySet()) {
+                for (Map.Entry<String, SceneStat> entry : hour.getValue().entrySet()) {
+                    SceneStat stat = entry.getValue();
+                    sb.append(hour.getKey()).append('\t')
+                            .append(entry.getKey()).append('\t')
+                            .append(stat.wattSec).append('\t')
+                            .append(stat.secMs).append('\t')
+                            .append(stat.maxTempC).append('\n');
+                }
+            }
+        }
+        ctx.getSharedPreferences(SCENE_PREFS, Context.MODE_PRIVATE)
+                .edit().putString("data", sb.toString()).apply();
     }
 
     /** 行内明确写出“前台/后台”，低于阈值的分量不显示。 */

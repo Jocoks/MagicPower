@@ -27,6 +27,15 @@
         <span class="feature-arrow">›</span>
       </a>
 
+      <a class="feature" href="#/usage">
+        <span class="feature-icon">📱</span>
+        <span class="feature-body">
+          <span class="feature-title">手机使用数据</span>
+          <span class="feature-desc">近 7 天耗电斜率、亮屏与续航分析</span>
+        </span>
+        <span class="feature-arrow">›</span>
+      </a>
+
       <a class="feature" href="#/thermal">
         <span class="feature-icon">🌡</span>
         <span class="feature-body">
@@ -49,7 +58,7 @@
            并在下方 view 区域加对应视图即可 -->
     </nav>
 
-    <p class="home-foot">MagicPower 1.3.1 · 需要 root</p>
+    <p class="home-foot">MagicPower 1.3.2 · 需要 root</p>
   </div>
 
   <!-- ==================== 系统状态 ==================== -->
@@ -68,18 +77,14 @@
 
     <div id="status-msg" class="status" role="status" aria-live="polite"></div>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>CPU 占用</h2>
+    <section class="card cpu-card">
+      <div class="cpu-head">
+        <h2>各核心频率上限<span id="status-core-count" class="cpu-count"></span></h2>
         <span id="status-cpu-value" class="big-value">—</span>
       </div>
-      <dl id="status-cpu-summary" class="kv status-kv"></dl>
-      <div id="status-cores" class="cores"></div>
-    </section>
-
-    <section class="card">
-      <h2>各核频率</h2>
-      <ul id="status-clusters" class="clusters"></ul>
+      <p class="cpu-hint">5 根柱，每根一秒；最右是现在，柱高是这一秒的 CPU 占用，最高的一根标黄；同簇核心共用频率</p>
+      <div id="status-cores" class="core-grid"></div>
+      <p id="status-cpu-summary" class="cpu-summary"></p>
     </section>
 
     <section class="card">
@@ -118,6 +123,78 @@
       </div>
       <dl id="status-screen-detail" class="kv status-kv"></dl>
     </section>
+  </div>
+
+  <!-- ==================== 手机使用数据 ==================== -->
+  <div id="view-usage" class="view" hidden>
+    <header class="page-head">
+      <button id="usage-back" class="back" aria-label="返回">‹</button>
+      <h1>手机使用数据</h1>
+    </header>
+
+    <p class="lead">数据来自系统管家（smartpowerprovider），统计最近 7 个完整日；进入页面时读取一次。</p>
+
+    <div class="bar">
+      <button id="usage-refresh" class="primary">刷新</button>
+      <span id="usage-range" class="usage-range"></span>
+    </div>
+
+    <div id="usage-msg" class="status" role="status" aria-live="polite"></div>
+
+    <div id="usage-body" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>续航分析</h2>
+        </div>
+        <div id="usage-stats" class="usage-stats"></div>
+        <p id="usage-note" class="usage-note"></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>每日放电斜率</h2>
+          <span class="chart-legend">橙：亮屏 · 灰：息屏</span>
+        </div>
+        <div id="usage-slope-chart" class="chart"></div>
+        <div id="usage-slope-meta" class="chart-meta"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>每日亮屏时长</h2>
+          <span class="chart-legend">小时 / 天</span>
+        </div>
+        <div id="usage-chart" class="chart"></div>
+        <div id="usage-chart-meta" class="chart-meta"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>电量曲线</h2>
+          <span class="chart-legend">每天一条，横轴 0–24 时</span>
+        </div>
+        <div id="usage-level-chart" class="chart"></div>
+        <div id="usage-level-legend" class="usage-legend"></div>
+        <div id="usage-level-meta" class="chart-meta"></div>
+      </section>
+
+      <section class="card">
+        <h2>每日明细</h2>
+        <div class="table-wrap">
+          <table class="usage-table">
+            <thead>
+              <tr><th>日期</th><th class="num">掉电</th><th class="num">亮屏斜率</th><th class="num">息屏斜率</th></tr>
+            </thead>
+            <tbody id="usage-days"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>使用最多的应用 <small>近 7 天前台时长</small></h2>
+        <ul id="usage-apps" class="usage-apps"></ul>
+      </section>
+    </div>
   </div>
 
   <!-- ==================== 发热自检 ==================== -->

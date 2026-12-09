@@ -14,6 +14,7 @@
 #include "report.hpp"
 #include "screen.hpp"
 #include "status.hpp"
+#include "usage.hpp"
 
 // App 保存所有可变状态并实现四个接口的路由。
 //
@@ -31,6 +32,7 @@ class App {
   private:
     void handleCheck(const http::Request& request, http::Response& response);
     void handleStatus(const http::Request& request, http::Response& response);
+    void handleUsage(const http::Request& request, http::Response& response);
     void handleStop(const http::Request& request, http::Response& response);
     void handleProcs(const http::Request& request, http::Response& response);
     void handleProcStop(const http::Request& request, http::Response& response);
@@ -83,6 +85,12 @@ class App {
     bool chargeValid_ = false;
     std::vector<LevelPoint> dischargePoints_;
     std::chrono::steady_clock::time_point chargeAt_{};
+
+    // 「手机使用数据」要起三个 app_process 读系统管家 provider，缓存 5 分钟。
+    std::mutex usageMutex_;
+    bool usageValid_ = false;
+    std::string usageJson_;
+    std::chrono::steady_clock::time_point usageAt_{};
 
     // 充电时每 30 秒记录一次功率（电压 × 电流）。
     ChargePowerRecorder powerRecorder_;
